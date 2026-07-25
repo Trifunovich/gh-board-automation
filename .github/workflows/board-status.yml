@@ -30,6 +30,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          [ -n "$GH_TOKEN" ] || { echo "::error::BOARD_PAT is empty — org secrets do not reach private repos on Free plan; set a repo secret"; exit 1; }
           OWNER="${GITHUB_REPOSITORY%%/*}"; REPO="${GITHUB_REPOSITORY#*/}"
 
           get_item() { # $1=issue number → ITEM_ID + STATUS_OPT (adds to project if absent)
