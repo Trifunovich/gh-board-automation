@@ -1,0 +1,132 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+var secret = Env("WEBHOOK_SECRET");
+var pat = Env("BOARD_PAT");
+var projectId = Env("PROJECT_ID", "PVT_kwHOA0AJF84Bea_P");
+var statusField = Env("STATUS_FIELD", "PVTSSF_lAHOA0AJF84Bea_PzhY1WAs");
+var optTodo = Env("OPT_TODO", "3a18ee1a");
+var optInProgress = Env("OPT_INPROGRESS", "9f583197");
+var optInReview = Env("OPT_INREVIEW", "7c45310b");
+var optDone = Env("OPT_DONE", "55b6e017");
+var optDeployed = Env("OPT_DEPLOYED", "b5de8661");
+
+var http = new HttpClient { BaseAddress = new Uri("https://api.github.com/") };
+http.DefaultRequestHeaders.Authorization = new("Bearer", pat);
+http.DefaultRequestHeaders.UserAgent.ParseAdd("board-hook");
+
+var issueRef = new Regex(@"#(\d+)", RegexOptions.Compiled);
+var closingRef = new Regex(@"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)",
+    RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+var app = WebApplication.CreateBuilder(args).Build();
+app.MapGet("/healthz", () => "ok");
+
+app.MapPost("/webhook", async (HttpRequest req) =>
+{
+    var body = await new StreamReader(req.Body).ReadToEndAsync();
+    if (!ValidSignature(req.Headers["X-Hub-Signature-256"], body))
+        return Results.Unauthorized();
+
+    var ev = req.Headers["X-GitHub-Event"].ToString();
+    using var json = JsonDocument.Parse(body);
+    var root = json.RootElement;
+
+    if (ev == "push")
+    {
+        var repo = root.GetProperty("repository").GetProperty("full_name").GetString()!;
+        var nums = root.GetProperty("commits").EnumerateArray()
+            .SelectMany(c => issueRef.Matches(c.GetProperty("message").GetString() ?? "")
+                .Select(m => int.Parse(m.Groups[1].Value)))
+            .Distinct();
+        foreach (var n in nums)
+        {
+            var item = await GetItem(repo, n);
+            // only promote fresh work; never demote a card already past In Progress
+            if (item is { } i && (i.Status is null || i.Status == optTodo))
+                await SetStatus(i.Id, optInProgress);
+        }
+    }
+    else if (ev == "pull_request")
+    {
+        var action = root.GetProperty("action").GetString();
+        var pr = root.GetProperty("pull_request");
+        if (action is "opened" or "ready_for_review" && !pr.GetProperty("draft").GetBoolean())
+        {
+            var repo = root.GetProperty("repository").GetProperty("full_name").GetString()!;
+            var text = pr.GetProperty("title").GetString() + " " + pr.GetProperty("body").GetString();
+            var nums = closingRef.Matches(text).Select(m => int.Parse(m.Groups[1].Value)).Distinct();
+            foreach (var n in nums)
+            {
+                var item = await GetItem(repo, n);
+                if (item is { } i && i.Status != optDone && i.Status != optDeployed)
+                    await SetStatus(i.Id, optInReview);
+            }
+        }
+    }
+    return Results.Ok();
+});
+
+app.Run();
+
+string Env(string name, string? fallback = null) =>
+    Environment.GetEnvironmentVariable(name) ?? fallback
+    ?? throw new InvalidOperationException($"{name} not set");
+
+bool ValidSignature(string? header, string body)
+{
+    if (header is null || !header.StartsWith("sha256=")) return false;
+    var expected = Convert.ToHexStringLower(
+        HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes(body)));
+    return CryptographicOperations.FixedTimeEquals(
+        Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(header[7..]));
+}
+
+async Task<JsonElement> GraphQl(string query, object variables)
+{
+    var resp = await http.PostAsJsonAsync("graphql", new { query, variables });
+    resp.EnsureSuccessStatusCode();
+    var doc = await resp.Content.ReadFromJsonAsync<JsonElement>();
+    if (doc.TryGetProperty("errors", out var errors))
+        throw new InvalidOperationException(errors.ToString());
+    return doc.GetProperty("data");
+}
+
+// Finds the issue's item on our project (adding it if absent). Null if issue not found.
+async Task<(string Id, string? Status)?> GetItem(string repoFullName, int number)
+{
+    var parts = repoFullName.Split('/');
+    var data = await GraphQl(
+        """
+        query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
+          id projectItems(first:20){nodes{id project{id}
+            fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{optionId}}}}}}}
+        """,
+        new { o = parts[0], r = parts[1], n = number });
+    if (data.GetProperty("repository").GetProperty("issue").ValueKind == JsonValueKind.Null)
+        return null;
+    var issue = data.GetProperty("repository").GetProperty("issue");
+    foreach (var node in issue.GetProperty("projectItems").GetProperty("nodes").EnumerateArray())
+    {
+        if (node.GetProperty("project").GetProperty("id").GetString() != projectId) continue;
+        var fv = node.GetProperty("fieldValueByName");
+        var status = fv.ValueKind == JsonValueKind.Null ? null : fv.GetProperty("optionId").GetString();
+        return (node.GetProperty("id").GetString()!, status);
+    }
+    var added = await GraphQl(
+        """
+        mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}
+        """,
+        new { p = projectId, c = issue.GetProperty("id").GetString() });
+    return (added.GetProperty("addProjectV2ItemById").GetProperty("item").GetProperty("id").GetString()!, null);
+}
+
+async Task SetStatus(string itemId, string optionId) =>
+    await GraphQl(
+        """
+        mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){updateProjectV2ItemFieldValue(
+          input:{projectId:$p,itemId:$i,fieldId:$f,value:{singleSelectOptionId:$o}}){projectV2Item{id}}}
+        """,
+        new { p = projectId, i = itemId, f = statusField, o = optionId });
