@@ -1,0 +1,10 @@
+# Append this job to a repo's VPS/prod deploy workflow (after the deploy job):
+# moves every Done card of that repo to Deployed.
+jobs:
+  board:
+    needs: deploy   # ← adjust to the actual deploy job id
+    uses: Trifunovich/gh-board-automation/.github/workflows/board-status.yml@main
+    with:
+      mode: deployed
+    secrets:
+      board-pat: ${{ secrets.BOARD_PAT }}

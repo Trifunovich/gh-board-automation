@@ -1,0 +1,14 @@
+# Per-repo stub → .github/workflows/board.yml in every tracked repo.
+# Needs secret BOARD_PAT (classic PAT, repo+project scopes):
+#   OfBirds repos: org-level secret. Trifunovich repos: per-repo secret.
+name: board
+on:
+  push:
+    branches-ignore: [main]
+  pull_request:
+    types: [opened, ready_for_review]
+jobs:
+  board:
+    uses: Trifunovich/gh-board-automation/.github/workflows/board-status.yml@main
+    secrets:
+      board-pat: ${{ secrets.BOARD_PAT }}
