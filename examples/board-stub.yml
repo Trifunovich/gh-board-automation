@@ -11,4 +11,4 @@ jobs:
   board:
     uses: Trifunovich/gh-board-automation/.github/workflows/board-status.yml@main
     secrets:
-      board-pat: ${{ secrets.BOARD_PAT }}
+      BOARD_PAT: ${{ secrets.BOARD_PAT }}

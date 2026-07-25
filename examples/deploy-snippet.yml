@@ -7,4 +7,4 @@ jobs:
     with:
       mode: deployed
     secrets:
-      board-pat: ${{ secrets.BOARD_PAT }}
+      BOARD_PAT: ${{ secrets.BOARD_PAT }}

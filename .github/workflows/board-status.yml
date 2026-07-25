@@ -10,14 +10,14 @@ on:
         type: string
         default: auto
     secrets:
-      board-pat:
+      BOARD_PAT:
         required: true
 
 jobs:
   move:
     runs-on: ubuntu-latest
     env:
-      GH_TOKEN: ${{ secrets.board-pat }}
+      GH_TOKEN: ${{ secrets.BOARD_PAT }}
       PROJECT_ID: PVT_kwHOA0AJF84Bea_P
       STATUS_FIELD: PVTSSF_lAHOA0AJF84Bea_PzhY1WAs
       OPT_TODO: 3a18ee1a
