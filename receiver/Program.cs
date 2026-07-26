@@ -12,6 +12,7 @@ var optInProgress = Env("OPT_INPROGRESS", "9f583197");
 var optInReview = Env("OPT_INREVIEW", "7c45310b");
 var optDone = Env("OPT_DONE", "55b6e017");
 var optDeployed = Env("OPT_DEPLOYED", "b5de8661");
+var startField = Env("START_FIELD", "PVTF_lAHOA0AJF84Bea_PzhY1cM0");
 
 var http = new HttpClient { BaseAddress = new Uri("https://api.github.com/") };
 http.DefaultRequestHeaders.Authorization = new("Bearer", pat);
@@ -46,7 +47,11 @@ app.MapPost("/webhook", async (HttpRequest req) =>
             var item = await GetItem(repo, n);
             // only promote fresh work; never demote a card already past In Progress
             if (item is { } i && (i.Status is null || i.Status == optTodo))
+            {
                 await SetStatus(i.Id, optInProgress);
+                // start of work: stamp Start once; a pre-planned date is never overwritten
+                if (i.Start is null) await SetDate(i.Id, DateTime.UtcNow.ToString("yyyy-MM-dd"));
+            }
         }
     }
     else if (ev == "pull_request")
@@ -95,14 +100,15 @@ async Task<JsonElement> GraphQl(string query, object variables)
 }
 
 // Finds the issue's item on our project (adding it if absent). Null if issue not found.
-async Task<(string Id, string? Status)?> GetItem(string repoFullName, int number)
+async Task<(string Id, string? Status, string? Start)?> GetItem(string repoFullName, int number)
 {
     var parts = repoFullName.Split('/');
     var data = await GraphQl(
         """
         query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
           id projectItems(first:20){nodes{id project{id}
-            fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{optionId}}}}}}}
+            status: fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{optionId}}
+            start: fieldValueByName(name:"Start"){... on ProjectV2ItemFieldDateValue{date}}}}}}}
         """,
         new { o = parts[0], r = parts[1], n = number });
     if (data.GetProperty("repository").GetProperty("issue").ValueKind == JsonValueKind.Null)
@@ -111,16 +117,18 @@ async Task<(string Id, string? Status)?> GetItem(string repoFullName, int number
     foreach (var node in issue.GetProperty("projectItems").GetProperty("nodes").EnumerateArray())
     {
         if (node.GetProperty("project").GetProperty("id").GetString() != projectId) continue;
-        var fv = node.GetProperty("fieldValueByName");
+        var fv = node.GetProperty("status");
         var status = fv.ValueKind == JsonValueKind.Null ? null : fv.GetProperty("optionId").GetString();
-        return (node.GetProperty("id").GetString()!, status);
+        var sv = node.GetProperty("start");
+        var start = sv.ValueKind == JsonValueKind.Null ? null : sv.GetProperty("date").GetString();
+        return (node.GetProperty("id").GetString()!, status, start);
     }
     var added = await GraphQl(
         """
         mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}
         """,
         new { p = projectId, c = issue.GetProperty("id").GetString() });
-    return (added.GetProperty("addProjectV2ItemById").GetProperty("item").GetProperty("id").GetString()!, null);
+    return (added.GetProperty("addProjectV2ItemById").GetProperty("item").GetProperty("id").GetString()!, null, null);
 }
 
 async Task SetStatus(string itemId, string optionId) =>
@@ -130,3 +138,11 @@ async Task SetStatus(string itemId, string optionId) =>
           input:{projectId:$p,itemId:$i,fieldId:$f,value:{singleSelectOptionId:$o}}){projectV2Item{id}}}
         """,
         new { p = projectId, i = itemId, f = statusField, o = optionId });
+
+async Task SetDate(string itemId, string date) =>
+    await GraphQl(
+        """
+        mutation($p:ID!,$i:ID!,$f:ID!,$d:Date!){updateProjectV2ItemFieldValue(
+          input:{projectId:$p,itemId:$i,fieldId:$f,value:{date:$d}}){projectV2Item{id}}}
+        """,
+        new { p = projectId, i = itemId, f = startField, d = date });
