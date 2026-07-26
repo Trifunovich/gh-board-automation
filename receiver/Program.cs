@@ -35,6 +35,12 @@ app.MapPost("/webhook", async (HttpRequest req) =>
     using var json = JsonDocument.Parse(body);
     var root = json.RootElement;
 
+    // Board bookkeeping must never fail a delivery. An exception here used to escape as a 500,
+    // which GitHub then redelivers — turning one bad reference into repeated failures and, worse,
+    // hiding the cause behind a generic error. Log it and acknowledge; the board self-heals on the
+    // next push, exactly like the graphify builder does.
+    try
+    {
     if (ev == "push")
     {
         var repo = root.GetProperty("repository").GetProperty("full_name").GetString()!;
@@ -45,8 +51,12 @@ app.MapPost("/webhook", async (HttpRequest req) =>
         foreach (var n in nums)
         {
             var item = await GetItem(repo, n);
-            // only promote fresh work; never demote a card already past In Progress
-            if (item is { } i && (i.Status is null || i.Status == optTodo))
+            // Only promote fresh work; never demote a card already past In Progress, and never
+            // touch a CLOSED issue. The closed check matters most on a merge push, which replays
+            // every branch commit — so the "(#14)" in a commit that was just merged and closed
+            // would otherwise re-open the card's status behind the merge. The status guard alone
+            // cannot cover that: a freshly added item reads Status null and would sail through.
+            if (item is { } i && !i.Closed && (i.Status is null || i.Status == optTodo))
             {
                 await SetStatus(i.Id, optInProgress);
                 // start of work: stamp Start once; a pre-planned date is never overwritten
@@ -66,10 +76,15 @@ app.MapPost("/webhook", async (HttpRequest req) =>
             foreach (var n in nums)
             {
                 var item = await GetItem(repo, n);
-                if (item is { } i && i.Status != optDone && i.Status != optDeployed)
+                if (item is { } i && !i.Closed && i.Status != optDone && i.Status != optDeployed)
                     await SetStatus(i.Id, optInReview);
             }
         }
+    }
+    }
+    catch (Exception ex)
+    {
+        app!.Logger.LogError(ex, "board update failed for {Event}", ev);
     }
     return Results.Ok();
 });
@@ -89,31 +104,43 @@ bool ValidSignature(string? header, string body)
         Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(header[7..]));
 }
 
-async Task<JsonElement> GraphQl(string query, object variables)
+async Task<JsonElement> GraphQl(string query, object variables, bool tolerateNotFound = false)
 {
     var resp = await http.PostAsJsonAsync("graphql", new { query, variables });
     resp.EnsureSuccessStatusCode();
     var doc = await resp.Content.ReadFromJsonAsync<JsonElement>();
     if (doc.TryGetProperty("errors", out var errors))
-        throw new InvalidOperationException(errors.ToString());
+    {
+        // A NOT_FOUND alongside data is GitHub saying "that number isn't an issue" — which is the
+        // normal answer for a PR number, and every merge commit carries one ("Merge pull request
+        // #19 from ..."). Treating it as fatal made the receiver 500 on EVERY merge, so the cards
+        // that merge was supposed to advance never moved. Data still comes back, with nulls.
+        var onlyNotFound = errors.EnumerateArray().All(e =>
+            e.TryGetProperty("type", out var t) && t.GetString() == "NOT_FOUND");
+        if (!(tolerateNotFound && onlyNotFound))
+            throw new InvalidOperationException(errors.ToString());
+    }
     return doc.GetProperty("data");
 }
 
-// Finds the issue's item on our project (adding it if absent). Null if issue not found.
-async Task<(string Id, string? Status, string? Start)?> GetItem(string repoFullName, int number)
+// Finds the issue's item on our project (adding it if absent). Null if the number is not an issue
+// (a PR number, or simply absent) — which is a routine answer, not an error.
+async Task<(string Id, string? Status, string? Start, bool Closed)?> GetItem(string repoFullName, int number)
 {
     var parts = repoFullName.Split('/');
     var data = await GraphQl(
         """
         query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){
-          id projectItems(first:20){nodes{id project{id}
+          id closed projectItems(first:20){nodes{id project{id}
             status: fieldValueByName(name:"Status"){... on ProjectV2ItemFieldSingleSelectValue{optionId}}
             start: fieldValueByName(name:"Start"){... on ProjectV2ItemFieldDateValue{date}}}}}}}
         """,
-        new { o = parts[0], r = parts[1], n = number });
-    if (data.GetProperty("repository").GetProperty("issue").ValueKind == JsonValueKind.Null)
+        new { o = parts[0], r = parts[1], n = number }, tolerateNotFound: true);
+    if (data.GetProperty("repository").ValueKind == JsonValueKind.Null
+        || data.GetProperty("repository").GetProperty("issue").ValueKind == JsonValueKind.Null)
         return null;
     var issue = data.GetProperty("repository").GetProperty("issue");
+    var closed = issue.GetProperty("closed").GetBoolean();
     foreach (var node in issue.GetProperty("projectItems").GetProperty("nodes").EnumerateArray())
     {
         if (node.GetProperty("project").GetProperty("id").GetString() != projectId) continue;
@@ -121,14 +148,15 @@ async Task<(string Id, string? Status, string? Start)?> GetItem(string repoFullN
         var status = fv.ValueKind == JsonValueKind.Null ? null : fv.GetProperty("optionId").GetString();
         var sv = node.GetProperty("start");
         var start = sv.ValueKind == JsonValueKind.Null ? null : sv.GetProperty("date").GetString();
-        return (node.GetProperty("id").GetString()!, status, start);
+        return (node.GetProperty("id").GetString()!, status, start, closed);
     }
     var added = await GraphQl(
         """
         mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}
         """,
         new { p = projectId, c = issue.GetProperty("id").GetString() });
-    return (added.GetProperty("addProjectV2ItemById").GetProperty("item").GetProperty("id").GetString()!, null, null);
+    return (added.GetProperty("addProjectV2ItemById").GetProperty("item").GetProperty("id").GetString()!,
+        null, null, closed);
 }
 
 async Task SetStatus(string itemId, string optionId) =>
