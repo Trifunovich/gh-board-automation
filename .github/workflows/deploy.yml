@@ -4,7 +4,11 @@ on:
     branches: [main]
     paths: [receiver/**]
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
   image:
+    # a parser that fails its tests must not reach the cluster: errors there are only logged
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read

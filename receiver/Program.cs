@@ -18,7 +18,6 @@ var http = new HttpClient { BaseAddress = new Uri("https://api.github.com/") };
 http.DefaultRequestHeaders.Authorization = new("Bearer", pat);
 http.DefaultRequestHeaders.UserAgent.ParseAdd("board-hook");
 
-var issueRef = new Regex(@"#(\d+)", RegexOptions.Compiled);
 var closingRef = new Regex(@"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)",
     RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
@@ -44,9 +43,10 @@ app.MapPost("/webhook", async (HttpRequest req) =>
     if (ev == "push")
     {
         var repo = root.GetProperty("repository").GetProperty("full_name").GetString()!;
+        // Only the numbers a commit declares as its own work (TicketRefs.cs). Counting every #N
+        // started cards for other repos' numbers and for pointer commits that merely list tickets.
         var nums = root.GetProperty("commits").EnumerateArray()
-            .SelectMany(c => issueRef.Matches(c.GetProperty("message").GetString() ?? "")
-                .Select(m => int.Parse(m.Groups[1].Value)))
+            .SelectMany(c => TicketRefs.Declared(c.GetProperty("message").GetString() ?? "", repo))
             .Distinct();
         foreach (var n in nums)
         {
